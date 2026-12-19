@@ -204,10 +204,10 @@ def _known_douyin_item(aweme_id):
 
 def needs_queue(url):
     """要去请求抖音分享页的链接：单独排队慢慢解析（见 _Pace），别的网站不用陪着等。合集里已经有数据的不用排。"""
-    if not DouyinShareIE.suitable(url):
-        return False
-    aid = DouyinShareIE.work_id(url)
-    return not (aid and _known_douyin_item(aid))
+    if DouyinShareIE.suitable(url):
+        aid = DouyinShareIE.work_id(url)
+        return not (aid and _known_douyin_item(aid))
+    return DouyinUserIE.suitable(url)       # 作者主页要翻页读全部作品，和其它抖音请求一起排队
 
 
 class _Pace:
@@ -325,6 +325,8 @@ class DouyinShareIE(InfoExtractor):
             if DouyinMixIE.suitable(urlh.url):      # 分享的是合集 / 短剧：列出里面的视频
                 return self.url_result(urlh.url, DouyinMixIE)
             aweme_id = self.work_id(urlh.url)
+            if not aweme_id and DouyinUserIE.suitable(urlh.url):  # 分享的是作者主页：列出全部作品让人勾选
+                return self.url_result(urlh.url, DouyinUserIE)
             if not aweme_id:
                 raise ExtractorError('这个抖音链接不是作品（可能是主页、直播间或音乐）：请粘贴单个视频、图文或者合集的链接', expected=True)
 
@@ -667,6 +669,63 @@ class DouyinMixIE(InfoExtractor):
         return self.url_result(f'https://www.douyin.com/video/{aid}', DouyinShareIE, aid,
                                ' '.join((a.get('desc') or '').split()) or f'抖音_{aid}',
                                duration=ms / 1000 or None, episode_number=no)
+
+
+class DouyinUserIE(InfoExtractor):
+    """抖音作者主页：列出该作者的全部公开作品，交给选集窗口勾选（每个作品再由 DouyinShareIE 解析）。
+    用免签名的 iesdouyin 投稿接口（和分享页同一套访客机制），不需要 cookies。"""
+    IE_NAME = 'douyin:user'
+    IE_DESC = '抖音作者主页（全部作品）'
+    _VALID_URL = r'''(?x)https?://(?:
+        (?:www\.|m\.)?douyin\.com/user/(?P<id>[\w-]+)|
+        (?:www\.)?iesdouyin\.com/(?:share/)?user/(?P<sid>[\w-]+)
+    )(?=[/?#]|$)'''
+    _HEADERS = {'User-Agent': MOBILE_UA, 'Referer': 'https://www.iesdouyin.com/'}
+    _API = 'https://www.iesdouyin.com'
+    _WEB = {'device_platform': 'web', 'version_code': '280500', 'version_name': '28.5.0'}
+    MAX_ENTRIES = 1000
+
+    def _real_extract(self, url):
+        m = self._match_valid_url(url)
+        sec_uid = m.group('id') or m.group('sid')
+        info = self._download_json(
+            f'{self._API}/aweme/v1/user/detail/', sec_uid, '读取作者信息',
+            headers=self._HEADERS, query={'sec_user_id': sec_uid, 'aid': 1128, **self._WEB}, fatal=False) or {}
+        user = info.get('user') or {}
+        entries = self._pages(sec_uid)
+        return self.playlist_result(
+            entries, sec_uid, user.get('nickname') or f'抖音主页_{sec_uid}', user.get('signature'),
+            vd_kind='抖音主页', uploader=user.get('nickname'),
+            playlist_count=int_or_none(user.get('aweme_count')))
+
+    def _pages(self, sec_uid):
+        entries, seen, cursor = [], set(), 0
+        for page in itertools.count(1):
+            if page > 20:           # 几百个作品的大主页：后面慢一点读，免得被当成机器
+                time.sleep(1)
+            data = self._download_json(
+                f'{self._API}/aweme/v1/aweme/post/', sec_uid, f'读取主页作品第 {page} 页',
+                headers=self._HEADERS,
+                query={'sec_user_id': sec_uid, 'count': 20, 'cursor': cursor, 'aid': 1128, **self._WEB})
+            items = [a for a in data.get('aweme_list') or [] if a.get('aweme_id') and a['aweme_id'] not in seen]
+            for a in items:
+                seen.add(a['aweme_id'])
+                _keep_douyin_item(a)
+                entries.append(self._entry(a))
+            nxt = int_or_none(data.get('max_cursor'))
+            if not data.get('has_more') or not items or nxt is None or nxt <= cursor or len(entries) >= self.MAX_ENTRIES:
+                break
+            cursor = nxt
+        if not entries:
+            raise ExtractorError('这个主页没有作品（可能设成了仅自己可见，或者作品都被删了）', expected=True)
+        return entries[:self.MAX_ENTRIES]
+
+    def _entry(self, a):
+        aid = a['aweme_id']
+        ms = int_or_none(a.get('duration')) or int_or_none(traverse_obj(a, ('video', 'duration'))) or 0
+        return self.url_result(f'https://www.douyin.com/video/{aid}', DouyinShareIE, aid,
+                               ' '.join((a.get('desc') or '').split()) or f'抖音_{aid}',
+                               duration=ms / 1000 or None)
 
 
 class KuaishouShareIE(InfoExtractor):
@@ -1169,7 +1228,7 @@ class WeixinChannelsIE(InfoExtractor):
         return round(float(m.group(1)) * {'': 1, '万': 1e4, '亿': 1e8}[m.group(2)]) if m else None
 
 
-CUSTOM_EXTRACTORS = (DouyinShareIE, DouyinMixIE, KuaishouShareIE, XiaoHongShuNoteIE, BilibiliOpusIE, WeixinChannelsIE)
+CUSTOM_EXTRACTORS = (DouyinShareIE, DouyinMixIE, DouyinUserIE, KuaishouShareIE, XiaoHongShuNoteIE, BilibiliOpusIE, WeixinChannelsIE)
 
 
 # 本程序会替换的内核接口。每组一起安装一次；FFmpeg 和 X 各有两个互相依赖的入口。

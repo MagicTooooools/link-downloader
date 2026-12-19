@@ -206,7 +206,8 @@ class DouyinEmptyPageTest(unittest.TestCase):
         good = self.DATA % '{"item_list":[{"aweme_id":"123","desc":"标题","images":[{"uri":"a","url_list":["https://p.com/a.jpeg"]}]}]}'
         to = {'a': ('https://www.iesdouyin.com/share/note/123/?region=CN', good), 'b': ('https://www.iesdouyin.com/share/video/123/', self.EMPTY),
               'c': ('https://www.iesdouyin.com/share/user/MS4wLj', '<html></html>'),
-              'd': ('https://www.iesdouyin.com/share/mix/detail/77/', '<html></html>')}
+              'd': ('https://www.iesdouyin.com/share/mix/detail/77/', '<html></html>'),
+              'e': ('https://www.iesdouyin.com/user/MS4wLj', '<html></html>')}
 
         def opened(_ie, url, *a, **k):
             asked.append(url)
@@ -223,9 +224,9 @@ class DouyinEmptyPageTest(unittest.TestCase):
             self.assertEqual(len(asked), 1)
             self.assertEqual(ie._real_extract('https://v.douyin.com/b')['title'], '标题')
             self.assertEqual(len(asked), 3)
-            with self.assertRaisesRegex(ex.ExtractorError, '不是作品'):
-                ie._real_extract('https://v.douyin.com/c')
+            self.assertEqual(ie._real_extract('https://v.douyin.com/c')['ie_key'], 'DouyinUser')
             self.assertEqual(ie._real_extract('https://v.douyin.com/d')['ie_key'], 'DouyinMix')
+            self.assertEqual(ie._real_extract('https://v.douyin.com/e')['ie_key'], 'DouyinUser')
 
     def test_selected_work(self):
         from app import explain
@@ -240,6 +241,7 @@ class DouyinEmptyPageTest(unittest.TestCase):
         body = self.DATA % json.dumps(dict(item_list=[wrong, target]))
         self.assertEqual(explain.page_kind(author), 'user')
         self.assertFalse(ex.DouyinShareIE.suitable(author))
+        self.assertTrue(ex.DouyinUserIE.suitable(author))
         self.assertFalse(ex.DouyinShareIE.suitable(author + '?aweme_id=123wrong'))
         self.assertIsNone(ex.DouyinShareIE.work_id(link + '?from=/video/111'))
         self.assertEqual(ex.DouyinShareIE.work_id(author + '?from=/video/111&modal_id=123'), '123')
@@ -268,8 +270,7 @@ class DouyinEmptyPageTest(unittest.TestCase):
             for landing in (author, 'https://www.iesdouyin.com/share/playlet/detail/99/'):
                 ie._download_webpage_handle = mock.Mock(return_value=(body, types.SimpleNamespace(url=landing)))
                 if landing == author:
-                    with self.assertRaisesRegex(ex.ExtractorError, '不是作品'):
-                        ie._real_extract(link)
+                    self.assertEqual(ie._real_extract(link)['ie_key'], 'DouyinUser')
                 else:
                     self.assertEqual(ie._real_extract(link)['ie_key'], 'DouyinMix')
 
@@ -820,6 +821,63 @@ class DouyinMixTest(unittest.TestCase):
         self.assertEqual((col['current'], collection.position(col)), (1, '2/120'))
         self.assertIsNone(collection.probe({'extractor_key': 'DouyinShare', 'id': '1'}, 'u', None))
         self.assertEqual(collection.position({'kind': '频道视频', 'entries': None}), '')
+
+
+@needs('yt_dlp')
+class DouyinUserTest(unittest.TestCase):
+    """抖音作者主页（3-5）：模拟投稿接口返回，不联网"""
+
+    def _ie(self, pages, user=None):
+        from app.extractors import DouyinUserIE
+        import yt_dlp
+        ie = DouyinUserIE(yt_dlp.YoutubeDL({'quiet': True}))
+        calls = []
+
+        def fake_json(url, vid, note=None, headers=None, query=None, fatal=True, **kw):
+            calls.append((url, dict(query or {})))
+            if url.endswith('/user/detail/'):
+                return {'user': user} if user else {}
+            return pages[int((query or {}).get('cursor', 0))]
+        ie._download_json = fake_json
+        return ie, calls
+
+    def test_user_pages(self):
+        a = lambda i, d=1000: {'aweme_id': str(i), 'desc': f'作品{i}\n #标签', 'duration': d}  # noqa: E731
+        pages = {0: {'aweme_list': [a(11), a(12)], 'max_cursor': 10, 'has_more': 1},
+                 10: {'aweme_list': [a(12), a(13, 0)], 'max_cursor': 20, 'has_more': 0}}
+        ie, calls = self._ie(pages, user={'nickname': '作者', 'signature': '简介', 'aweme_count': 99})
+        info = ie._real_extract('https://www.douyin.com/user/MS4wLjA')
+        self.assertEqual((info['_type'], info['title'], info['description'], info['vd_kind'], info['uploader']),
+                         ('playlist', '作者', '简介', '抖音主页', '作者'))
+        self.assertEqual(info['playlist_count'], 99)
+        es = info['entries']
+        self.assertEqual([e['id'] for e in es], ['11', '12', '13'])            # 翻页时重复的那个只留一次
+        self.assertEqual(es[0]['url'], 'https://www.douyin.com/video/11')
+        self.assertEqual((es[0]['title'], es[0]['duration']), ('作品11 #标签', 1.0))
+        self.assertIsNone(es[2]['duration'])
+        self.assertEqual([q.get('cursor') for u, q in calls if 'aweme/post' in u], [0, 10])
+        from app import collection
+        col = collection.from_playlist(info)
+        self.assertEqual((col['kind'], col['uploader'], len(col['entries'])), ('抖音主页', '作者', 3))
+        self.assertNotIn('no', col['entries'][0])
+
+    def test_cursor_guard_and_empty(self):
+        pages = {0: {'aweme_list': [{'aweme_id': '5', 'desc': 'x'}], 'max_cursor': 0, 'has_more': True}}
+        ie, calls = self._ie(pages)
+        info = ie._real_extract('https://www.iesdouyin.com/share/user/MS4wLjA')
+        self.assertEqual(len(info['entries']), 1)                              # 游标不前进：不能死循环
+        self.assertEqual(len([u for u, q in calls if 'aweme/post' in u]), 1)
+        ie, _ = self._ie({0: {'aweme_list': [], 'has_more': 0}})
+        with self.assertRaisesRegex(Exception, '没有作品'):
+            ie._real_extract('https://www.douyin.com/user/MS4wLjA')
+
+    def test_urls(self):
+        from app.extractors import DouyinUserIE, DouyinShareIE
+        self.assertTrue(DouyinUserIE.suitable('https://www.douyin.com/user/MS4wLjA'))
+        self.assertTrue(DouyinUserIE.suitable('https://m.douyin.com/user/MS4wLjA?tab=post'))
+        self.assertTrue(DouyinUserIE.suitable('https://www.iesdouyin.com/share/user/MS4wLjA'))
+        self.assertFalse(DouyinUserIE.suitable('https://www.douyin.com/video/7585423646034873642'))
+        self.assertFalse(DouyinShareIE.suitable('https://www.douyin.com/user/MS4wLjA'))
 
 
 class AndroidMultiVideoTest(unittest.TestCase):
