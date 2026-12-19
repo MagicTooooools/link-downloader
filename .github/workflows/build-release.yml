@@ -1,0 +1,268 @@
+# 推版本 tag（vX.Y.Z）或手动触发时，自动构建并发布 Windows、Android、macOS 安装包。
+# macOS 为实验性构建：代码里有 Windows 特有的 os.startfile / DPAPI，功能尚不完整，见发布说明。
+# 私密文件（签名密钥、Telegram api、ffmpeg）由 GitHub Secrets 注入，tools/ci_secrets.py 还原。
+name: 构建并发布
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的版本 tag（如 v3.0.0）；留空用当前提交的 v 前缀 tag'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-release
+  cancel-in-progress: false
+
+jobs:
+  # 先定下本次的版本号，后面几个 job 和 Release 都用它，保证产物名字一致
+  version:
+    name: 确定版本号
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.out.outputs.tag }}
+      ver: ${{ steps.out.outputs.ver }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: out
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.tag }}"
+          if [ -z "$tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "tag 格式不对（应为 vX.Y.Z）：$tag" >&2
+            exit 1
+          fi
+          ver="${tag#v}"
+          # 必须与 app/__init__.py、android build.gradle.kts 里的版本一致
+          py=$(sed -n "s/^APP_VERSION *= *'\([^']*\)'.*/\1/p" app/__init__.py)
+          gradle=$(sed -n 's/^ *versionName = "\([^"]*\)".*/\1/p' android/app/build.gradle.kts)
+          if [ "$py" != "$ver" ] || [ "$gradle" != "$ver" ]; then
+            echo "版本不一致：tag=$ver，app/__init__.py=$py，build.gradle.kts=$gradle" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: 电脑版（Windows exe / zip）
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: pan/go.mod
+          cache-dependency-path: pan/go.sum
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: 装 Inno Setup 6
+        run: choco install innosetup --no-progress -y
+      - name: 安装 NDK
+        shell: bash
+        run: |
+          ndk=$(awk -F'"' '/^    ndkVersion = "/ { print $2 }' android/app/build.gradle.kts)
+          test -n "$ndk"
+          test -d "$ANDROID_HOME/ndk/$ndk" || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk"
+      - name: 装 PyInstaller / Inno Setup 所需工具
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\python.exe -m pip install -c constraints.txt -r requirements.txt
+      - name: 还原私密文件
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          TG_API_TXT: ${{ secrets.TG_API_TXT }}
+          FFMPEG_ZIP: ${{ secrets.FFMPEG_ZIP }}
+        run: .venv/Scripts/python.exe -X utf8 tools/ci_secrets.py
+      - name: 打包三个包（Windows 用 build_release.py，带完整校验）
+        shell: bash
+        run: .venv/Scripts/python.exe -X utf8 tools/build_release.py
+      - name: 找到本次产物目录
+        id: out
+        shell: bash
+        run: |
+          set -euo pipefail
+          d=$(ls -td dist/*/ | head -1)
+          echo "dir=$d" >> "$GITHUB_OUTPUT"
+          ls -l "$d/installer"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            ${{ steps.out.outputs.dir }}installer/LinkDownloader-${{ needs.version.outputs.ver }}-windows-setup.exe
+            ${{ steps.out.outputs.dir }}installer/LinkDownloader-${{ needs.version.outputs.ver }}-windows.zip
+          if-no-files-found: error
+
+  android:
+    name: 手机版（Android apk）
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'    # 与 Chaquopy 一致
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: pan/go.mod
+          cache-dependency-path: pan/go.sum
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: gradle
+      - name: 安装 NDK
+        shell: bash
+        run: |
+          ndk=$(awk -F'"' '/^    ndkVersion = "/ { print $2 }' android/app/build.gradle.kts)
+          test -n "$ndk"
+          test -d "$ANDROID_HOME/ndk/$ndk" || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk"
+      - name: 还原签名密钥
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: python -X utf8 tools/ci_secrets.py android
+      - name: 构建 release APK
+        working-directory: android
+        run: sh ./gradlew :app:assembleRelease --no-daemon --console=plain
+      - name: 重命名并校验 APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          test -s "$apk"
+          out="LinkDownloader-${{ needs.version.outputs.ver }}-android.apk"
+          cp "$apk" "$out"
+          python -X utf8 -c "import sys; sys.path.insert(0,'tools'); import notices; notices.check_archive('$out')"
+          ls -l "$out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: LinkDownloader-${{ needs.version.outputs.ver }}-android.apk
+          if-no-files-found: error
+
+  macos:
+    name: 苹果版（macOS，实验性）
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: pan/go.mod
+          cache-dependency-path: pan/go.sum
+      - name: 装依赖
+        run: |
+          python -m pip install -c constraints.txt -r requirements.txt
+      - name: 编译网盘引擎
+        run: go build -buildvcs=true -tags nowebtorrent,purego_utp,nosqlite -trimpath -ldflags '-s -w' -o pan-engine ./cmd/pan-engine
+        working-directory: pan
+      - name: 生成随包文件
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/assets
+          echo "${{ needs.version.outputs.tag }} $(date -u +%Y-%m-%dT%H:%M:%SZ) ci-macos" > build/assets/build-info.txt
+          cp pan/pan-engine build/pan-engine
+          cp notices/common.txt notices/windows.txt notices/
+      - name: PyInstaller 打包 .app
+        shell: bash
+        env:
+          LD_BUILD: ${{ github.workspace }}/build
+          LD_MACOS: '1'
+          LD_VERSION: ${{ needs.version.outputs.ver }}
+        run: python -X utf8 -m PyInstaller build_macos.spec --distpath build/dist --workpath build/pyi --noconfirm
+      - name: 打成 zip 产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd build/dist
+          zip -qry "../../LinkDownloader-${{ needs.version.outputs.ver }}-macos.zip" "链接解析下载器.app"
+          cd ../..
+          ls -l "LinkDownloader-${{ needs.version.outputs.ver }}-macos.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: LinkDownloader-${{ needs.version.outputs.ver }}-macos.zip
+          if-no-files-found: error
+
+  release:
+    name: 创建 GitHub Release 并上传
+    needs: [version, windows, android, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: 整理产物并写发布说明
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ needs.version.outputs.ver }}"
+          mkdir -p out
+          cp artifacts/windows/LinkDownloader-$ver-windows-setup.exe out/
+          cp artifacts/windows/LinkDownloader-$ver-windows.zip out/
+          cp artifacts/android/LinkDownloader-$ver-android.apk out/
+          cp artifacts/macos/LinkDownloader-$ver-macos.zip out/
+          ls -l out
+          # 发布说明：优先用仓库里的定稿，没有就用简短模板并标明 mac 为实验性
+          if [ -f "发布说明/$ver.md" ]; then
+            cp "发布说明/$ver.md" release-body.md
+            printf '\n---\n\n' >> release-body.md
+          else
+            printf '# v%s\n\n' "$ver" > release-body.md
+          fi
+          {
+            echo '> macOS 版为实验性构建：核心仍有 Windows 特有的「打开文件」「登录加密」等调用，功能不完整，仅供试用和反馈。'
+            echo ''
+            echo '## 下载'
+            echo "- Windows 安装版：\`LinkDownloader-$ver-windows-setup.exe\`"
+            echo "- Windows 免安装：\`LinkDownloader-$ver-windows.zip\`"
+            echo "- 安卓：\`LinkDownloader-$ver-android.apk\`"
+            echo "- macOS（实验性）：\`LinkDownloader-$ver-macos.zip\`"
+          } >> release-body.md
+      - name: 创建或更新 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/* --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" out/* --repo "$REPO" --title "$TAG" --notes-file release-body.md
+          fi

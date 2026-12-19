@@ -1,0 +1,96 @@
+# 每天把上游（fork 链的源头）的 main 同步到本仓库，开 PR 等人审，不直接改 main。
+# 上游地址可用仓库变量 UPSTREAM_REPO 覆盖；默认与代码里「官方」地址一致。
+name: 同步上游
+
+on:
+  schedule:
+    - cron: '23 3 * * *'          # 每天 03:23 UTC
+  workflow_dispatch:
+    inputs:
+      upstream:
+        description: '上游仓库（owner/repo），留空用 vars.UPSTREAM_REPO 或默认值'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: 同步上游到 PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 准备 Git 身份
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: 同步上游 main 到 sync/upstream 分支
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_UPSTREAM: ${{ inputs.upstream }}
+          VAR_UPSTREAM: ${{ vars.UPSTREAM_REPO }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          upstream="${INPUT_UPSTREAM:-${VAR_UPSTREAM:-MoyerZhang-Claude/link-downloader}}"
+          echo "上游仓库：$upstream"
+          git remote add upstream "https://github.com/${upstream}.git"
+          git fetch upstream main --no-tags
+
+          base="origin/main"
+          head="sync/upstream"
+          # 上次同步留下的分支：以它为基础接着合，避免重复开 PR
+          if git show-ref --verify --quiet "refs/remotes/origin/$head"; then
+            git checkout -B "$head" "origin/$head"
+          else
+            git checkout -B "$head" "$base"
+          fi
+
+          if git merge --no-edit --no-ff "upstream/main"; then
+            echo "MERGED=1" >> "$GITHUB_ENV"
+          else
+            # 冲突不自行解决：把冲突留在分支上，开 PR 时说明需要人工处理
+            git add -A
+            git -c core.quotepath=false commit -m "合并上游 $upstream/main（有冲突，需人工解决）" || true
+            echo "MERGED=0" >> "$GITHUB_ENV"
+          fi
+          git push --force origin "$head"
+
+          # 已有打开的 PR 就只更新分支，不重复开
+          existing=$(gh pr list --repo "$REPO" --head "$head" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            echo "已有 PR #$existing，分支已更新"
+            exit 0
+          fi
+
+          # 上游没有新提交就不开无改动的 PR（--no-ff 即便无改动也会生成空合并提交）
+          commits=$(git log --oneline "$base..upstream/main" | head -30)
+          if [ "${MERGED:-0}" = "1" ] && [ -z "$commits" ]; then
+            echo "上游无新提交，跳过开 PR"
+            exit 0
+          fi
+
+          gh label create upstream --repo "$REPO" --description "自动同步上游的改动" --color 0e8a16 >/dev/null 2>&1 || true
+          gh label create do-not-merge --repo "$REPO" --description "有冲突或问题，勿合并" --color b60205 >/dev/null 2>&1 || true
+          if [ "${MERGED:-0}" = "1" ]; then
+            title="同步上游 ${upstream}/main（$(date -u +%Y-%m-%d)）"
+            body=$(printf '自动同步上游 `%s/main` 到本仓库。检查通过后合并到 main。\n\n上游提交：\n```\n%s\n```' "$upstream" "$commits")
+            gh pr create --repo "$REPO" --head "$head" --base main --title "$title" --body "$body" --label upstream
+          else
+            title="同步上游 ${upstream}/main（有冲突，需人工解决）"
+            body=$(printf '自动同步时发生冲突，已在分支 `%s` 上留下冲突标记，请人工解决后再合并。**不要直接合并未解决的冲突。**' "$head")
+            gh pr create --repo "$REPO" --head "$head" --base main --title "$title" --body "$body" --label upstream --label do-not-merge
+          fi
