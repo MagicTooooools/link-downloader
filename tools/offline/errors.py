@@ -120,12 +120,12 @@ class ExplainTest(unittest.TestCase):
         def offline(self, url, *a, **k):
             raise RuntimeError('联网了')
         with mock.patch.object(core.yt().YoutubeDL, 'extract_info', offline), mock.patch.object(core, 'folder_cookies', lambda: []):
-            for url in ('https://x.com/NASA', 'https://x.com/', 'https://twitter.com/elonmusk/media', 'https://www.douyin.com/', 'https://www.douyin.com/user/MS4',
+            for url in ('https://x.com/NASA', 'https://x.com/', 'https://twitter.com/elonmusk/media', 'https://www.douyin.com/',
                         'https://www.kuaishou.com/profile/3x', 'https://www.xiaohongshu.com/explore', 'https://www.xiaohongshu.com/user/profile/65f0', 'https://www.bilibili.com/'):
                 with self.assertRaisesRegex(Exception, 'Unsupported URL') as got:
                     core.extract(opts, url)
                 self.assertTrue(self.why(url, str(got.exception)).dead, url)
-            for url in ('https://x.com/a/status/1', 'https://weibo.com/u/2066652961', 'https://www.youtube.com/', 'https://space.bilibili.com/1', 'https://abc.com/'):
+            for url in ('https://x.com/a/status/1', 'https://weibo.com/u/2066652961', 'https://www.youtube.com/', 'https://space.bilibili.com/1', 'https://abc.com/', 'https://www.douyin.com/user/MS4'):
                 with self.assertRaisesRegex(RuntimeError, '联网了'):
                     core.extract(opts, url)
 

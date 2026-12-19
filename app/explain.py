@@ -105,6 +105,9 @@ def wrong_page(url):
         tail = '（推文的链接里有 /status/ 和一串数字）' if key == 'x.com' else ''
         if kind == 'home':
             return Why(f'这是{sep}{name}{sep}的首页，不是某一个视频', f'{how}，点「分享」→「复制链接」，再粘贴到这里{tail}。', dead=True)
+        if key == 'douyin.com':
+            return Why(f'这是{sep}{name}{sep}的个人主页', f'粘贴主页链接会列出作者的全部作品让你勾选（最多 1000 个）。'
+                       f'想下某一个作品，{how}，点「分享」→「复制链接」，再粘贴到这里{tail}。', dead=True)
         return Why(f'这是{sep}{name}{sep}的个人主页，不是某一个视频',
                    f'现在还不能整个主页一起下。{how}，点「分享」→「复制链接」，再粘贴到这里{tail}。', dead=True)
     if host and not path and not query:
